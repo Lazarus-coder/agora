@@ -263,6 +263,32 @@ def replay_cmd(transcript: str, output: Optional[str]) -> None:
     console.print(f"  [bold green]✓[/bold green] Replay saved: [underline]{path}[/underline]")
 
 
+@cli.command(name="compare")
+@click.argument("first", type=click.Path(exists=True, dir_okay=False))
+@click.argument("second", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "-o", "--output", default=None,
+    help="Where to write the HTML page (default: next to the first transcript, FIRST_vs_SECOND.html).",
+)
+@click.option("--any-topic", is_flag=True, help="Compare two debates even when their topics differ.")
+def compare_cmd(first: str, second: str, output: Optional[str], any_topic: bool) -> None:
+    """Compare two JSON transcripts of the same topic side by side on one HTML page."""
+    from rich.markup import escape
+
+    from agora.compare import write_comparison
+
+    try:
+        path, summary = write_comparison(first, second, output, any_topic)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        sys.exit(1)
+    except (KeyError, TypeError) as exc:
+        console.print(f"[bold red]Error:[/bold red] a transcript is missing a field the comparison needs: {exc}")
+        sys.exit(1)
+    console.print(f"  {summary}", highlight=False)
+    console.print(f"  [bold green]✓[/bold green] Comparison saved: [underline]{escape(path)}[/underline]")
+
+
 @cli.command(name="gallery")
 @click.option(
     "-o", "--output", default="gallery", show_default=True, metavar="DIR",

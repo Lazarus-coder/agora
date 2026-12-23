@@ -7,6 +7,10 @@ reconstructed from the git history.
 ## [Unreleased]
 
 ### Added
+- `agora compare FIRST.json SECOND.json [-o PAGE]`: two debates on the same topic side by side on one self-contained
+  HTML page: differences in the setup, each speaker's stance per round and closing stance, consensus per round, the
+  latest crux of each speaker, scorecard totals and both syntheses. Computed from the transcripts, no model involved.
+  Two different topics are refused unless `--any-topic` is given.
 - Project page in `docs/` (served by GitHub Pages): a computational note that states the phase map, the polarity
   of a `POSITION:` line, the consensus score, the `--dynamic` stop rule and the scorecard's repeat test as
   equations, with three interactive figures that run JavaScript ports of these functions on a short fictional

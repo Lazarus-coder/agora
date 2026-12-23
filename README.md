@@ -546,6 +546,11 @@ agora replay ./my_reports/debate_topic_20261119_155605.json            # writes 
 agora run --topic "Topic" --preset neutral --replay                    # or write it right after the debate
 agora run --topic "Topic" --preset neutral --output ./my_reports
 
+# Compare two debates on the same topic (another model, format or number of rounds) on one HTML page: what was
+# different in the setup, each speaker's stance per round, consensus, open questions (CRUX: lines), both syntheses.
+# No model is called. Different topics are refused unless you add --any-topic.
+agora compare ./run_a/debate_topic_20261223_120000.json ./run_b/debate_topic_20261223_121500.json
+
 # Sample gallery: one offline --dry-run replay per format (committee, court, redteam, parliament) and one preset, plus an
 # index.html linking them; static files that can be served as they are. The speeches are canned placeholder
 # text, so the pages show the layout, not real arguments (the index page says so).
@@ -568,6 +573,7 @@ Agora is a small hobby project. Know what you are getting:
 - **Not on PyPI yet.** Install from the repository: `pip install git+https://github.com/bernhardbrugger/agora` or the clone shown above. The presets ship inside the package (`agora/personas/`); to add your own, use an editable install (`pip install -e .`) and drop the YAML there.
 - **Model aliases are pinned model IDs** (for example `sonnet` → `claude-sonnet-5-5`, `flash` → `gemini-3.8-flash`, `sol` → `gpt-6.2-sol`; the Anthropic and Gemini ones were last checked on 2026-11-26, the OpenAI ones on 2026-11-28). Providers retire models; if an alias fails, pass a current full model ID with `--model`. Gemini runs on the Google Gen AI SDK (`google-genai`); the Gemini path is tested against a fake SDK only, not against the live API.
 - **The scorecard reads words, not meaning.** A stance comes from simple word matching on the `POSITION:` line, and a repeat is word overlap, so a paraphrased argument is not caught. "Unsupported" is a word pattern too: it misses claims phrased without a figure or a study word, and cited sources are listed, never checked. The steelman and crux checks only see whether a `STEELMAN:` or `CRUX:` line is there, not whether it is fair or the real crux.
+- **A comparison shows differences, not causes.** `agora compare` matches speakers by exact name and puts two transcripts side by side. Two runs of the same model on the same topic already differ by chance, so one pair does not show that the model, format or evidence made the difference.
 - **The consensus meter is a rough heuristic.** It combines keyword overlap with simple word matching on each agent's `POSITION:` line. It does not understand meaning and can misread negations.
 - **Every agent is the same underlying model** playing a role. Debates can converge because of that, not because an argument won.
 - **Personas are archetypes, not real people.** The presets describe styles of thinking (for example the value investor or the crisis leader). They deliberately do not name or imitate real people, living or dead; before 2026-11-16 four presets did, and they were replaced for that reason. Your own presets should follow the same rule.
