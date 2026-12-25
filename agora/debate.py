@@ -269,6 +269,18 @@ def run_debate(
 # Report serialisation
 # ---------------------------------------------------------------------------
 
+def _claim_path(directory: Path, stem: str) -> Path:
+    """Create ``stem.md``, or ``stem_2.md``, ``stem_3.md``, ... when a debate of the same second has it."""
+    number = 1
+    while True:
+        path = directory / (f"{stem}.md" if number == 1 else f"{stem}_{number}.md")
+        try:
+            path.open("x").close()  # create it here: a check before writing would race with another process
+            return path
+        except FileExistsError:
+            number += 1
+
+
 def _save_report(
     topic: str,
     agent_configs: list[dict],
@@ -292,7 +304,7 @@ def _save_report(
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = re.sub(r"[^\w]+", "_", topic.lower())[:40].strip("_")
-    path = out / f"debate_{slug}_{timestamp}.md"
+    path = _claim_path(out, f"debate_{slug}_{timestamp}")
 
     trend = " → ".join(f"{s:.0%}" for s in consensus_scores)
 

@@ -103,6 +103,8 @@ reconstructed from the git history.
   account of what is tested.
 
 ### Fixed
+- Two debates on the same topic that ended in the same second wrote to the same file, so the first report and its
+  transcript were lost (five quick `--dry-run` debates left one report). The later one now gets `_2`, `_3`, ...
 - The Grok aliases `grok` (default) and `grok-mini` pointed to `grok-3` and `grok-3-mini`, which no longer appear
   in xAI's model list. They now mean `grok-4.7`, the flagship on that list, and `grok-4.3`, its lower-priced text
   model (xAI names no small model). Read from docs.x.ai/docs/models on 2026-11-28; xAI's deprecation page answered

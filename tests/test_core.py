@@ -6,6 +6,7 @@ No test calls a real LLM provider.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,25 @@ def test_report_contains_rounds_scores_and_synthesis(tmp_path):
     assert "## Round 1 · Opening Statement · Consensus: 25%" in report
     assert "## Round 2 · Closing Argument · Consensus: 50%" in report
     assert report.rstrip().endswith("They partly agree.")
+
+
+def test_debates_of_the_same_second_do_not_overwrite_each_other(tmp_path, monkeypatch):
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 25, 12, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr("agora.debate.datetime", Frozen)
+    paths = [
+        _save_report("Ban cars?", [{"name": "Ada"}], 1, "fake", HISTORY, f"Synthesis {i}.", [0.5], str(tmp_path))
+        for i in (1, 2, 3)
+    ]
+    assert [Path(p).name for p in paths] == [
+        "debate_ban_cars_20261225_120000.md", "debate_ban_cars_20261225_120000_2.md",
+        "debate_ban_cars_20261225_120000_3.md",
+    ]
+    for i, path in enumerate(paths, 1):
+        assert Path(path).read_text(encoding="utf-8").rstrip().endswith(f"Synthesis {i}.")
 
 
 # ── position polarity ───────────────────────────────────────────────────────
