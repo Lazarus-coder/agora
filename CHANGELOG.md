@@ -7,6 +7,12 @@ reconstructed from the git history.
 ## [Unreleased]
 
 ### Added
+- `agora run --repeat N`: the same debate N times (2 to 50), to see how much of the result is chance. It prints the
+  number of model calls and asks before the first paid one (`--yes` skips every such question). Reports and transcripts
+  go to their own folder; when a run fails or is stopped, the finished ones are kept and no further call is made.
+- `agora spread RUN.json RUN.json ... [-o PAGE]`: one self-contained HTML page over several transcripts of the same
+  debate: closing stances per speaker, lowest, median and highest consensus per round, every run, open questions and
+  syntheses. It says when the setups differ and how little a few identical runs prove. No model involved.
 - `agora compare FIRST.json SECOND.json [-o PAGE]`: two debates on the same topic side by side on one self-contained
   HTML page: differences in the setup, each speaker's stance per round and closing stance, consensus per round, the
   latest crux of each speaker, scorecard totals and both syntheses. Computed from the transcripts, no model involved.

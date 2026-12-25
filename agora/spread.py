@@ -1,0 +1,272 @@
+"""Spread page: several runs of the same debate, to see how much of the result is chance.
+
+One debate shows one outcome. Repeating it with the same setup shows how often each speaker
+ends for or against and how far the consensus score moves. Everything is computed from the JSON
+transcripts, no model involved. Like the replay page the result loads nothing from outside and
+escapes every string from the transcripts.
+"""
+
+from __future__ import annotations
+
+from html import escape
+from pathlib import Path
+from statistics import median
+from typing import Optional
+
+from agora.compare import _COMPARE_CSS, _topic_key
+from agora.replay import _CSS, DISCLAIMER, load_transcript
+from agora.scorecard import build_scorecard, latest_cruxes
+
+STANCES = ("for", "against", "neutral")
+NO_POSITION = "no position"
+
+_SPREAD_CSS = """
+.range{position:relative;height:10px;min-width:9em;background:var(--line);border-radius:5px;margin-top:4px}
+.range span{position:absolute;top:0;height:100%;min-width:3px;background:var(--accent);opacity:.45;border-radius:5px}
+.range i{position:absolute;top:-3px;width:3px;height:16px;margin-left:-1px;background:var(--fg)}
+.split{display:flex;height:14px;min-width:9em;border-radius:3px;overflow:hidden;background:var(--line);margin-top:4px}
+.split .for{background:var(--for)}.split .against{background:var(--against)}
+.split .neutral{background:var(--none)}
+.file{white-space:nowrap}
+details{margin:.5em 0}summary{cursor:pointer}
+"""
+
+
+def could_still_differ(runs: int) -> float:
+    """Upper 95% limit for how often another result can still occur after ``runs`` identical ones."""
+    return 1 - 0.05 ** (1 / runs)
+
+
+def _setup(t: dict) -> dict[str, object]:
+    """Everything recorded in a transcript that must be equal for two debates to be repeats."""
+    fmt = t.get("format")
+    return {
+        "model": t["provider"],
+        "format": fmt["id"] if fmt else None,
+        "planned rounds": t["planned_rounds"],
+        "speakers": [(a["name"], a.get("role", "")) for a in t["agents"]],
+        "evidence cards": [(c["title"], c["text"]) for c in t.get("evidence") or []],
+    }
+
+
+def _percentages(scores: list[Optional[float]]) -> Optional[dict]:
+    """Lowest, middle and highest score in whole percent; None when no run had a score."""
+    known = [s for s in scores if s is not None]
+    if not known:
+        return None
+    return {
+        "low": round(min(known) * 100), "median": round(median(known) * 100),
+        "high": round(max(known) * 100), "scores": len(known),
+    }
+
+
+def build_spread(transcripts: list[dict]) -> dict:
+    """The numbers behind the page, in the order the transcripts were given."""
+    cards = [build_scorecard(t) for t in transcripts]
+    by_name = [{a["name"]: a for a in card["agents"]} for card in cards]
+    names = list(dict.fromkeys(name for side in by_name for name in side))
+    speakers = []
+    for name in names:
+        # None: the speaker was not in that debate
+        closing = [(side[name]["closing"] or NO_POSITION) if name in side else None for side in by_name]
+        here = [c for c in closing if c is not None]
+        counts = {s: here.count(s) for s in (*STANCES, NO_POSITION) if s in here}
+        speakers.append({
+            "name": name,
+            "closing": closing,
+            "runs": len(here),
+            "counts": counts,
+            "moved": sum(1 for side in by_name if name in side and side[name]["moved"]),
+            "always": here[0] if len(counts) == 1 and len(here) == len(cards) and here[0] != NO_POSITION else None,
+        })
+
+    rounds = []
+    for number in sorted({r["number"] for t in transcripts for r in t["rounds"]}):
+        scores = [r["consensus"] for t in transcripts for r in t["rounds"] if r["number"] == number]
+        rounds.append({"round": number, "held": len(scores), "percent": _percentages(scores)})
+    last = [t["rounds"][-1]["consensus"] if t["rounds"] else None for t in transcripts]
+
+    first = _setup(transcripts[0])
+    return {
+        "runs": len(transcripts),
+        "differs": [key for key in first if any(_setup(t)[key] != first[key] for t in transcripts[1:])],
+        "canned": any(t["provider"].startswith("dryrun/") for t in transcripts),
+        "speakers": speakers,
+        "rounds": rounds,
+        "final": _percentages(last),
+        "final_each": [None if s is None else round(s * 100) for s in last],
+        "cruxes": [dict(latest_cruxes(card)) for card in cards],
+    }
+
+
+def headline(spread: dict) -> str:
+    """Two sentences with the result; contains no text from the transcripts."""
+    speakers = spread["speakers"]
+    same = sum(1 for s in speakers if s["always"])
+    final = spread["final"]
+    consensus = (
+        f"Final consensus: {final['low']}% to {final['high']}%, median {final['median']}%." if final
+        else "No run has a consensus score."
+    )
+    return (
+        f"{same} of {len(speakers)} speaker(s) ended with the same stance in all {spread['runs']} runs. {consensus}"
+    )
+
+
+def counts_text(speaker: dict) -> str:
+    """``for 4, against 1``"""
+    return ", ".join(f"{stance} {n}" for stance, n in speaker["counts"].items())
+
+
+def notes(spread: dict) -> list[str]:
+    """What the reader has to know before trusting the numbers."""
+    out = []
+    if spread["differs"]:
+        out.append(
+            f"These debates are not pure repeats, they differ in: {', '.join(spread['differs'])}. "
+            "The spread below mixes that with chance."
+        )
+    if spread["canned"]:
+        out.append("Canned --dry-run replies are the same every time, so this shows the layout, not a real spread.")
+    limit = round(could_still_differ(spread["runs"]) * 100)
+    out.append(
+        f"After {spread['runs']} runs, even a result that came out the same every time could still come out "
+        f"differently in up to {limit}% of further runs (95% confidence limit). A stable result means the model "
+        "keeps saying it, not that it is right."
+    )
+    return out
+
+
+def _split(speaker: dict) -> str:
+    parts = "".join(
+        f'<span class="{s}" style="width:{100 * speaker["counts"][s] / speaker["runs"]:.2f}%"></span>'
+        for s in STANCES if s in speaker["counts"]
+    )
+    return f'{escape(counts_text(speaker))}<div class="split" aria-hidden="true">{parts}</div>'
+
+
+def _range(percent: Optional[dict]) -> str:
+    if percent is None:
+        return "no score"
+    low, mid, high = percent["low"], percent["median"], percent["high"]
+    return (
+        f'<div class="range" aria-hidden="true"><span style="left:{low}%;width:{high - low}%"></span>'
+        f'<i style="left:{mid}%"></i></div>'
+    )
+
+
+def render_spread(transcripts: list[dict], labels: list[str]) -> str:
+    """Return the spread page as one HTML string; ``labels`` name the runs (file names)."""
+    e = escape  # quote=True by default: safe in text and in attribute values
+    s = build_spread(transcripts)
+    first = transcripts[0]
+    n = s["runs"]
+    out: list[str] = []
+    add = out.append
+
+    def table(head: list[str], rows: list[list[str]]) -> None:
+        """Cells are HTML: the caller escapes."""
+        add('<div class="scroll"><table><thead><tr>' + "".join(f'<th scope="col">{h}</th>' for h in head)
+            + "</tr></thead><tbody>")
+        for row in rows:
+            add("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>")
+        add("</tbody></table></div>")
+
+    add("<!doctype html>")
+    add('<html lang="en"><head><meta charset="utf-8">')
+    add('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    add("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">")
+    add(f"<title>{n} runs: {e(first['topic'])}</title>")
+    add(f"<style>{_CSS}{_COMPARE_CSS}{_SPREAD_CSS}</style></head><body><main>")
+
+    add(f"<header><small>agora: one debate, {n} runs</small>")
+    add(f"<h1>{e(first['topic'])}</h1>")
+    add(f'<p class="headline">{e(headline(s))}</p>')
+    fmt = first.get("format")
+    models = ", ".join(dict.fromkeys(t["provider"] for t in transcripts))
+    add(f'<p class="meta">{e(models)} · {int(first["planned_rounds"])} planned rounds · '
+        f'format: {e(fmt["name"]) if fmt else "none"}</p>')
+    for text in notes(s):
+        add(f'<p class="note">{e(text)}</p>')
+    for text in dict.fromkeys(t["format"]["disclaimer"] for t in transcripts if t.get("format")):
+        add(f'<p class="note"><strong>Disclaimer:</strong> {e(text)}</p>')
+    add(f'<p class="note">{e(DISCLAIMER)}</p></header>')
+
+    add("<h2>Where each speaker ended</h2>")
+    table(["Speaker", "Closing stance", "Changed position"], [
+        [e(x["name"]), _split(x), f"in {x['moved']} of {x['runs']} runs"] for x in s["speakers"]
+    ])
+    add('<p class="meta">The closing stance is the last one stated in a POSITION: line, found by simple word '
+        'matching; "neutral" can also mean that no known word was in the line.</p>')
+
+    add("<h2>Consensus</h2>")
+
+    def consensus_row(label: str, held: str, percent: Optional[dict]) -> list[str]:
+        numbers = [f"{percent[k]}%" for k in ("low", "median", "high")] if percent else ["-"] * 3
+        return [label, held, *numbers, _range(percent)]
+
+    rows = [consensus_row(f"Round {int(r['round'])}", str(r["held"]), r["percent"]) for r in s["rounds"]]
+    if any(r["held"] != n for r in s["rounds"]):  # runs of different length end in different rounds
+        rows.append(consensus_row("<strong>Last round of each run</strong>", str(n), s["final"]))
+    table(["", "Runs", "Lowest", "Median", "Highest", "0 to 100%"], rows)
+    add('<p class="meta">How close the speeches of a round were, not who is right. The band runs from the lowest to '
+        "the highest run, the mark is the median.</p>")
+
+    add("<h2>Every run</h2>")
+    table(["Run", *(e(x["name"]) for x in s["speakers"]), "Rounds", "Final consensus", "Transcript"], [
+        [
+            str(i + 1),
+            *(f'<span class="chip {x["closing"][i]}">{x["closing"][i]}</span>' if x["closing"][i] else "not there"
+              for x in s["speakers"]),
+            str(len(t["rounds"])),
+            "no score" if s["final_each"][i] is None else f"{s['final_each'][i]}%",
+            f'<span class="file">{e(labels[i])}</span>',
+        ]
+        for i, t in enumerate(transcripts)
+    ])
+
+    add("<h2>Open questions</h2>")
+    add('<p class="meta">Each speaker\'s latest CRUX: line per run, the question that would change their position.</p>')
+    asked = False
+    for x in s["speakers"]:
+        said = [(i, side[x["name"]]["text"]) for i, side in enumerate(s["cruxes"], 1) if x["name"] in side]
+        if said:
+            asked = True
+            add(f"<details><summary>{e(x['name'])} ({len(said)} of {x['runs']} runs)</summary><ul>")
+            out.extend(f"<li>Run {i}: {e(text)}</li>" for i, text in said)
+            add("</ul></details>")
+    if not asked:
+        add("<p>No speaker named a crux in any run.</p>")
+
+    add("<h2>Moderator syntheses</h2>")
+    for i, t in enumerate(transcripts, 1):
+        add(f'<details><summary>Run {i}</summary><div class="turn"><div class="text">{e(t["synthesis"])}'
+            "</div></div></details>")
+    add("</main></body></html>")
+    return "\n".join(out) + "\n"
+
+
+def write_spread(files: list[str | Path], output: str | Path | None = None) -> tuple[str, dict]:
+    """Read the transcripts of one repeated debate; return the page's path and the numbers.
+
+    The page goes next to the first transcript as ``spread.html`` unless ``output`` is given.
+    Raises ``ValueError`` for fewer than two files, for a file given twice, for a file that is no
+    transcript and for different topics.
+    """
+    paths = [Path(f) for f in files]
+    if len(paths) < 2:
+        raise ValueError("a spread needs at least two transcripts of the same debate")
+    seen = set()
+    for path in paths:
+        if path.resolve() in seen:
+            raise ValueError(f"{path} was given twice; it would count as two runs")
+        seen.add(path.resolve())
+    transcripts = [load_transcript(p) for p in paths]
+    for path, t in zip(paths[1:], transcripts[1:]):
+        if _topic_key(t["topic"]) != _topic_key(transcripts[0]["topic"]):
+            raise ValueError(f"{path} is about {t['topic']!r}, {paths[0]} about {transcripts[0]['topic']!r}")
+    page = render_spread(transcripts, [p.name for p in paths])
+    target = Path(output) if output else paths[0].with_name("spread.html")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(page, encoding="utf-8")
+    return str(target), build_spread(transcripts)

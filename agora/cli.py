@@ -103,6 +103,15 @@ def cli():
     help="Call this tool of --mcp-server once before the debate; its result becomes the next evidence card. Use read-only tools. Repeat for more.",
 )
 @click.option(
+    "--repeat", default=1, type=click.IntRange(1, 50), show_default=True, metavar="N",
+    help="Hold the same debate N times and write a page that shows how much the results differ. "
+         "Costs N times the model calls; the number is shown, and confirmed, before the first one.",
+)
+@click.option(
+    "--yes", "-y", is_flag=True, default=False,
+    help="Do not ask before a long or repeated debate (for scripts).",
+)
+@click.option(
     "--dry-run", "dry_run", is_flag=True, default=False,
     help="Use canned offline replies instead of a model: no API key, no cost. Shows the flow, not a debate.",
 )
@@ -123,6 +132,8 @@ def run(
     evidence_files: tuple[str, ...],
     mcp_server: Optional[str],
     mcp_calls: tuple[str, ...],
+    repeat: int,
+    yes: bool,
     dry_run: bool,
 ) -> None:
     """Run a structured multi-agent debate on any topic."""
@@ -182,7 +193,7 @@ def run(
             f"[bold yellow]Warning:[/bold yellow] {rounds} rounds will make this "
             "debate long and expensive."
         )
-        if not click.confirm("Continue?"):
+        if not yes and not click.confirm("Continue?"):
             sys.exit(0)
 
     if rounds < 2:
@@ -207,7 +218,7 @@ def run(
                 console.print(
                     "[bold yellow]Warning:[/bold yellow] More than 8 agents may be slow and expensive."
                 )
-                if not click.confirm("Continue?"):
+                if not yes and not click.confirm("Continue?"):
                     sys.exit(0)
             agent_configs = make_neutral_agents(count)
         else:
@@ -215,17 +226,16 @@ def run(
                 console.print(
                     "[bold yellow]Warning:[/bold yellow] More than 8 agents may be slow and expensive."
                 )
-                if not click.confirm("Continue?"):
+                if not yes and not click.confirm("Continue?"):
                     sys.exit(0)
             agent_configs = parsed
 
-    report_path = run_debate(
+    debate = dict(
         topic=topic,
         agent_configs=agent_configs,
         rounds=rounds,
         model=model,
         provider_name=provider,
-        output_dir=output,
         stream=not no_stream,
         dynamic=dynamic,
         convergence_threshold=convergence,
@@ -233,13 +243,59 @@ def run(
         debate_format=debate_format,
         evidence=evidence,
     )
+    if repeat > 1:
+        _run_repeated(repeat, output, debate, make_replay, ask=not yes)
+        return
+    report_path = run_debate(output_dir=output, **debate)
     if make_replay:
-        from pathlib import Path
+        _write_replay_of(report_path)
 
-        from agora.replay import write_replay
 
-        page = write_replay(Path(report_path).with_suffix(".json"))
-        console.print(f"  [bold green]✓[/bold green] Replay saved: [underline]{page}[/underline]")
+def _write_replay_of(report_path: str) -> None:
+    from pathlib import Path
+
+    from agora.replay import write_replay
+
+    page = write_replay(Path(report_path).with_suffix(".json"))
+    console.print(f"  [bold green]✓[/bold green] Replay saved: [underline]{page}[/underline]")
+
+
+def _run_repeated(times: int, output: str, debate: dict, make_replay: bool, ask: bool) -> None:
+    """``agora run --repeat``: say what it costs, hold the debates, write the spread page."""
+    from pathlib import Path
+
+    from rich.markup import escape
+
+    from agora.repeat import model_calls, repeat_debate, repeat_folder
+
+    each = model_calls(len(debate["agent_configs"]), debate["rounds"], debate["moderator_interventions"])
+    offline = debate["provider_name"].lower() == "dryrun"
+    console.print(
+        f"  {times} debates x {'up to ' if debate['dynamic'] else ''}{each} model calls = "
+        f"{'at most ' if debate['dynamic'] else ''}{times * each} calls"
+        f"{' (canned replies, no cost)' if offline else ', plus retries, on your own API key'}.",
+        highlight=False,
+    )
+    if ask and not offline and not click.confirm("Continue?"):
+        sys.exit(0)
+
+    folder = repeat_folder(output, debate["topic"])
+    reports, stopped = repeat_debate(
+        times, folder, lambda number: console.rule(f"[bold]Run {number} of {times}[/bold]"), **debate
+    )
+    if make_replay:
+        for report in reports:
+            _write_replay_of(report)
+    if stopped is not None:
+        reason = "stopped by you" if isinstance(stopped, KeyboardInterrupt) else f"{type(stopped).__name__}: {stopped}"
+        console.print(
+            f"[bold red]Error:[/bold red] run {len(reports) + 1} of {times} did not finish ({escape(reason)}). "
+            f"{len(reports)} finished run(s) are in {escape(str(folder))}."
+        )
+    if len(reports) > 1:
+        _print_spread([str(Path(report).with_suffix(".json")) for report in reports], None)
+    if stopped is not None:
+        sys.exit(1)
 
 
 @cli.command(name="replay")
@@ -287,6 +343,39 @@ def compare_cmd(first: str, second: str, output: Optional[str], any_topic: bool)
         sys.exit(1)
     console.print(f"  {summary}", highlight=False)
     console.print(f"  [bold green]✓[/bold green] Comparison saved: [underline]{escape(path)}[/underline]")
+
+
+def _print_spread(files: list[str], output: Optional[str]) -> None:
+    """Write the spread page and print its numbers; a bad file ends the command with a message."""
+    from rich.markup import escape
+
+    from agora.spread import counts_text, headline, notes, write_spread
+
+    try:
+        path, spread = write_spread(files, output)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        sys.exit(1)
+    except (KeyError, TypeError) as exc:
+        console.print(f"[bold red]Error:[/bold red] a transcript is missing a field the spread needs: {exc}")
+        sys.exit(1)
+    console.print(f"  [bold]{headline(spread)}[/bold]", highlight=False)
+    for speaker in spread["speakers"]:
+        console.print(f"  {escape(speaker['name'])}: {counts_text(speaker)}", highlight=False)
+    for note in notes(spread):
+        console.print(f"  [dim]{note}[/dim]", highlight=False)
+    console.print(f"  [bold green]✓[/bold green] Spread saved: [underline]{escape(path)}[/underline]")
+
+
+@cli.command(name="spread")
+@click.argument("transcripts", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "-o", "--output", default=None,
+    help="Where to write the HTML page (default: spread.html next to the first transcript).",
+)
+def spread_cmd(transcripts: tuple[str, ...], output: Optional[str]) -> None:
+    """Show how much several runs of the same debate differ: closing stances and consensus range."""
+    _print_spread(list(transcripts), output)
 
 
 @cli.command(name="gallery")

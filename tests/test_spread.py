@@ -1,0 +1,205 @@
+"""`agora spread` and `agora run --repeat`: how much of a debate's result is chance."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from agora.cli import cli
+from agora.spread import build_spread, could_still_differ, headline, notes, render_spread, write_spread
+from agora.transcript import build_transcript, save_transcript
+
+EVIL = '<script>alert("x")</script><img src=x onerror=alert(1)>'
+FOR, AGAINST, VAGUE = "POSITION: I support it.", "POSITION: I oppose it.", "POSITION: It depends."
+
+
+def _debate(turns, scores, **kw):
+    """``turns``: one dict per round, speaker name -> text."""
+    names = list(dict.fromkeys(name for rnd in turns for name in rnd))
+    args = dict(
+        topic="Ban cars?",
+        agent_configs=[{"name": n} for n in names],
+        planned_rounds=2,
+        provider_label="fake/one",
+        history=[
+            {"round": i, "phase": "opening", "agent": name, "text": text}
+            for i, rnd in enumerate(turns, 1) for name, text in rnd.items()
+        ],
+        synthesis="Synthesis.",
+        consensus_scores=list(scores),
+    )
+    args.update(kw)
+    return build_transcript(**args)
+
+
+def _runs():
+    return [
+        _debate([{"Ada": FOR, "Bo": AGAINST}, {"Ada": FOR, "Bo": AGAINST}], (0.2, 0.3)),
+        _debate([{"Ada": FOR, "Bo": AGAINST}, {"Ada": FOR, "Bo": FOR}], (0.4, 0.9)),
+        _debate([{"Ada": AGAINST, "Bo": VAGUE}, {"Ada": FOR, "Bo": VAGUE}], (0.1, 0.5)),
+        _debate([{"Ada": FOR, "Bo": "Nothing."}, {"Ada": FOR, "Bo": "Nothing."}], (0.3, 0.4)),
+    ]
+
+
+def _save(folder, transcripts):
+    return [save_transcript(folder / f"run{i}.json", t) for i, t in enumerate(transcripts, 1)]
+
+
+def _rows(page: str, heading: str) -> list[list[str]]:
+    """The body rows of the first table after ``heading``, cells without tags."""
+    table = re.search(rf"<h2>{heading}</h2>.*?<tbody>(.*?)</tbody>", page, re.S).group(1)
+    return [
+        [re.sub(r"<[^>]+>", "", cell) for cell in re.findall(r"<td>(.*?)</td>", row, re.S)]
+        for row in re.findall(r"<tr>(.*?)</tr>", table, re.S)
+    ]
+
+
+def test_closing_stances_are_counted_per_speaker():
+    ada, bo = build_spread(_runs())["speakers"]
+    assert ada["counts"] == {"for": 4}
+    assert (ada["always"], ada["moved"], ada["runs"]) == ("for", 1, 4)
+    assert bo["counts"] == {"for": 1, "against": 1, "neutral": 1, "no position": 1}
+    assert (bo["always"], bo["moved"]) == (None, 1)
+
+
+def test_consensus_range_uses_the_last_round_of_every_run():
+    spread = build_spread(_runs())
+    assert spread["final"] == {"low": 30, "median": 45, "high": 90, "scores": 4}
+    assert spread["final_each"] == [30, 90, 50, 40]
+    assert [r["percent"]["high"] for r in spread["rounds"]] == [40, 90]
+    assert headline(spread) == (
+        "1 of 2 speaker(s) ended with the same stance in all 4 runs. Final consensus: 30% to 90%, median 45%."
+    )
+
+
+def test_a_run_cut_short_counts_with_its_own_last_round():
+    short = _debate([{"Ada": FOR, "Bo": FOR}], (0.8,))
+    runs = [*_runs()[:2], short]
+    spread = build_spread(runs)
+    assert spread["final_each"] == [30, 90, 80]
+    assert [r["held"] for r in spread["rounds"]] == [3, 2]
+    last = _rows(render_spread(runs, ["a", "b", "c"]), "Consensus")[-1]
+    assert last[:5] == ["Last round of each run", "3", "30%", "80%", "90%"]
+
+
+def test_never_stating_a_position_is_not_a_stable_stance():
+    silent = [_debate([{"Ada": "Nothing."}], (0.5,)) for _ in range(3)]
+    spread = build_spread(silent)
+    assert spread["speakers"][0]["always"] is None
+    assert spread["speakers"][0]["counts"] == {"no position": 3}
+
+
+def test_a_speaker_missing_from_one_run_did_not_end_the_same_in_all():
+    both = [{"Ada": FOR, "Bo": FOR}]
+    runs = [_debate(both, (0.5,)), _debate([{"Ada": FOR}], (0.5,)), _debate(both, (0.5,))]
+    spread = build_spread(runs)
+    assert [s["always"] for s in spread["speakers"]] == ["for", None]
+    assert _rows(render_spread(runs, ["a", "b", "c"]), "Every run")[1][2] == "not there"
+
+
+def test_a_missing_score_is_left_out_not_counted_as_zero():
+    runs = _runs()[:2]
+    runs[0]["rounds"][-1]["consensus"] = None
+    spread = build_spread(runs)
+    assert spread["final"] == {"low": 90, "median": 90, "high": 90, "scores": 1}
+    assert _rows(render_spread(runs, ["a", "b"]), "Every run")[0][4] == "no score"
+    runs[1]["rounds"][-1]["consensus"] = 0.0  # a real score of zero is not a missing one
+    assert build_spread(runs)["final"] == {"low": 0, "median": 0, "high": 0, "scores": 1}
+    runs[1]["rounds"][-1]["consensus"] = None
+    assert "No run has a consensus score." in headline(build_spread(runs))
+
+
+@pytest.mark.parametrize("change, named", [
+    (dict(provider_label="fake/two"), "model"),
+    (dict(planned_rounds=7), "planned rounds"),
+    (dict(agent_configs=[{"name": "Ada"}, {"name": "Bo", "role": "New role."}]), "speakers"),
+    (dict(evidence=[{"id": "E1", "title": "a.txt", "text": "x", "truncated": False}]), "evidence cards"),
+    (dict(debate_format={"id": "court", "name": "Court", "disclaimer": "No advice."}), "format"),
+])
+def test_another_setup_is_not_passed_off_as_chance(change, named):
+    turns = [{"Ada": FOR, "Bo": FOR}]
+    spread = build_spread([_debate(turns, (0.5,)), _debate(turns, (0.5,), **change)])
+    assert spread["differs"] == [named]
+    assert f"they differ in: {named}." in notes(spread)[0]
+
+
+def test_equal_setups_get_no_such_warning():
+    spread = build_spread(_runs())
+    assert spread["differs"] == []
+    assert not any("differ in" in n or "Canned" in n for n in notes(spread))
+
+
+def test_the_limit_for_identical_results_is_the_exact_binomial_one():
+    # the chance to see n identical results in a row when another one has this probability is 5%
+    for n in (2, 5, 20):
+        assert (1 - could_still_differ(n)) ** n == pytest.approx(0.05)
+    assert "in up to 53% of further runs" in notes(build_spread(_runs()))[-1]
+
+
+def test_page_lists_every_run_and_every_round():
+    page = render_spread(_runs(), ["r1.json", "r2.json", "r3.json", "r4.json"])
+    assert _rows(page, "Every run")[1] == ["2", "for", "for", "2", "90%", "r2.json"]
+    assert _rows(page, "Every run")[3] == ["4", "for", "no position", "2", "40%", "r4.json"]
+    assert len(_rows(page, "Consensus")) == 2  # equally long runs need no extra line for the last round
+    assert _rows(page, "Consensus")[0][:5] == ["Round 1", "4", "10%", "25%", "40%"]
+    assert _rows(page, "Where each speaker ended")[0] == ["Ada", "for 4", "in 1 of 4 runs"]
+
+
+def test_open_questions_name_the_run_they_come_from():
+    runs = _runs()[:2]
+    runs[1]["rounds"][0]["turns"][0]["text"] = f"CRUX: Do buses run at night?\n{FOR}"
+    page = render_spread(runs, ["a", "b"])
+    assert "Ada (1 of 2 runs)" in page
+    assert "<li>Run 2: Do buses run at night?</li>" in page
+    assert "No speaker named a crux in any run." in render_spread(_runs(), list("abcd"))
+
+
+def test_model_text_is_escaped_and_nothing_is_loaded():
+    evil = _debate(
+        [{EVIL: f"{EVIL}\nCRUX: {EVIL}\nPOSITION: for {EVIL}"}], (0.5,), topic=EVIL, provider_label=EVIL,
+        synthesis=EVIL, debate_format={"id": "x", "name": EVIL, "disclaimer": f"Not advice. {EVIL}"},
+    )
+    page = render_spread([evil, evil], [EVIL, EVIL])
+    assert not re.search(r"<(script|link|iframe|img|object|embed)\b", page, re.I)
+    assert not re.search(r"https?://|@import|url\(", page, re.I)
+    assert "default-src 'none'" in page
+    assert page.count("Not advice. &lt;script&gt;") == 1
+
+
+def test_cli_writes_the_page_next_to_the_first_transcript(tmp_path):
+    result = CliRunner().invoke(cli, ["spread", *_save(tmp_path, _runs())])
+    assert result.exit_code == 0, result.output
+    assert "Bo: for 1, against 1, neutral 1, no position 1" in " ".join(result.output.split())
+    assert "30% to 90%" in (tmp_path / "spread.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("break_it, message", [
+    (lambda f: f[:1], "at least two"),
+    (lambda f: [f[0], f[1], f[0]], "given twice"),
+    (lambda f: [f[0], _overwrite(f[1], topic="Ban bikes?")], "is about 'Ban bikes?'"),
+    (lambda f: [f[0], _overwrite(f[1], schema="other")], "not an agora transcript"),
+    (lambda f: [f[0], _overwrite(f[1], rounds=None)], "missing a field"),
+])
+def test_cli_refuses_bad_input_with_a_message(tmp_path, break_it, message):
+    files = break_it(_save(tmp_path, _runs()))
+    result = CliRunner().invoke(cli, ["spread", *files])
+    assert result.exit_code == 1
+    assert message in " ".join(result.output.split())
+    assert not list(tmp_path.glob("*.html"))
+
+
+def _overwrite(path: str, **fields) -> str:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    Path(path).write_text(json.dumps({**data, **fields}), encoding="utf-8")
+    return path
+
+
+def test_case_and_the_question_mark_do_not_make_another_topic(tmp_path):
+    runs = _runs()[:2]
+    runs[1]["topic"] = "  ban  CARS"
+    path, spread = write_spread(_save(tmp_path, runs))
+    assert spread["runs"] == 2 and Path(path).name == "spread.html"

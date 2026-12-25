@@ -1,0 +1,148 @@
+"""`agora run --repeat N`: the same debate several times, with its cost said first."""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+from click.testing import CliRunner
+
+from agora.cli import cli
+from agora.providers.base import LLMProvider
+from agora.repeat import model_calls, repeat_folder
+
+
+class Scripted(LLMProvider):
+    """Counts its calls; ends each debate with the next stance of ``endings``; can fail at one call."""
+
+    display_name = "scripted"
+
+    def __init__(self, endings=("support",), fail_at=None, error=RuntimeError("quota [used] up")):
+        self.endings, self.fail_at, self.error = endings, fail_at, error
+        self.calls = self.debates = 0
+
+    def complete(self, system, messages, max_tokens=1024):
+        self.calls += 1
+        if self.calls == self.fail_at:
+            raise self.error
+        if "Socratic" in system:
+            return "NONE"
+        if "debate analyst" in system:
+            self.debates += 1
+            return "Synthesis."
+        return f"Words.\nPOSITION: I {self.endings[self.debates % len(self.endings)]} it."
+
+    def stream(self, system, messages, max_tokens=1024):
+        yield self.complete(system, messages, max_tokens)
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    monkeypatch.setattr("agora.cli.load_dotenv", lambda *a, **k: None)
+
+    def invoke(provider, *args, answer=None):
+        if provider:
+            monkeypatch.setattr(LLMProvider, "resolve", staticmethod(lambda name, model=None: provider))
+        result = CliRunner().invoke(
+            cli, ["run", "--topic", "Ban cars?", "--output", str(tmp_path), "--no-stream", *args], input=answer
+        )
+        result.flat = " ".join(result.output.split())
+        return result
+
+    return invoke
+
+
+@pytest.mark.parametrize("extra, interventions", [([], True), (["--no-interventions"], False)])
+@pytest.mark.parametrize("speakers, rounds", [(2, 2), (3, 5)])
+def test_the_announced_number_of_calls_is_the_real_one(run, speakers, rounds, extra, interventions):
+    fake = Scripted()
+    result = run(fake, "--agents", str(speakers), "--rounds", str(rounds), "--repeat", "3", "--yes", *extra)
+    assert result.exit_code == 0, result.output
+    assert fake.calls == 3 * model_calls(speakers, rounds, interventions)
+    assert f"= {fake.calls} calls" in result.flat
+    assert result.flat.index("model calls") < result.flat.index("Run 1 of 3")
+
+
+def test_a_format_counts_its_own_speakers_and_rounds(run):
+    fake = Scripted()
+    result = run(fake, "--format", "court", "--repeat", "2", "--yes")
+    assert result.exit_code == 0, result.output
+    assert f"= {fake.calls} calls" in result.flat
+
+
+def test_dynamic_debates_announce_a_maximum(run):
+    fake = Scripted()
+    result = run(fake, "--agents", "2", "--rounds", "5", "--dynamic", "--convergence", "0.1", "--repeat", "2", "--yes")
+    announced = int(re.search(r"at most (\d+) calls", result.flat).group(1))
+    assert announced == 2 * model_calls(2, 5)
+    assert 0 < fake.calls < announced
+
+
+def test_every_run_is_saved_and_the_spread_shows_the_different_endings(run, tmp_path):
+    fake = Scripted(endings=("support", "oppose", "support"))
+    result = run(fake, "--agents", "Ann,Bob", "--rounds", "2", "--repeat", "3", "--yes", "--replay")
+    assert result.exit_code == 0, result.output
+    assert "Ann: for 2, against 1" in result.flat
+    (folder,) = tmp_path.iterdir()
+    assert len(list(folder.glob("debate_*.md"))) == len(list(folder.glob("debate_*.json"))) == 3
+    assert len(list(folder.glob("debate_*.html"))) == 3
+    assert "0 of 2 speaker(s) ended with the same stance in all 3 runs" in (folder / "spread.html").read_text("utf-8")
+
+
+def test_a_paid_series_asks_first_and_no_means_no_call(run, tmp_path):
+    fake = Scripted()
+    result = run(fake, "--rounds", "2", "--repeat", "2", answer="n\n")
+    assert result.exit_code == 0
+    assert "on your own API key" in result.flat
+    assert fake.calls == 0
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_dry_run_does_not_ask(run):
+    result = run(None, "--rounds", "2", "--repeat", "2", "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert "no cost" in result.flat and "Continue?" not in result.flat
+    assert "not a real spread" in result.flat
+
+
+@pytest.mark.parametrize("error, said", [
+    (RuntimeError("quota [used] up"), "RuntimeError: quota [used] up"), (KeyboardInterrupt(), "stopped by you"),
+])
+def test_an_error_keeps_the_finished_runs_and_stops(run, tmp_path, error, said):
+    per_run = model_calls(2, 2)
+    fake = Scripted(fail_at=2 * per_run + 1, error=error)
+    result = run(fake, "--agents", "2", "--rounds", "2", "--repeat", "5", "--yes")
+    assert result.exit_code == 1
+    assert f"run 3 of 5 did not finish ({said})" in result.flat
+    assert fake.calls == 2 * per_run + 1  # no further call after the failure
+    (folder,) = tmp_path.iterdir()
+    assert len(list(folder.glob("debate_*.json"))) == 2
+    assert "all 2 runs" in (folder / "spread.html").read_text(encoding="utf-8")
+
+
+def test_one_finished_run_is_no_spread(run, tmp_path):
+    result = run(Scripted(fail_at=model_calls(2, 2) + 1), "--agents", "2", "--rounds", "2", "--repeat", "3", "--yes")
+    assert result.exit_code == 1
+    assert "1 finished run(s)" in result.flat
+    assert "at least two" not in result.flat  # the user did nothing wrong, so no second error about that
+    assert not list(tmp_path.rglob("spread.html"))
+
+
+def test_a_single_run_writes_no_folder_and_no_spread(run, tmp_path):
+    result = run(Scripted(), "--agents", "2", "--rounds", "2")
+    assert result.exit_code == 0, result.output
+    assert "model calls" not in result.flat
+    assert sorted(p.suffix for p in tmp_path.iterdir()) == [".json", ".md"]
+
+
+def test_yes_also_answers_the_question_about_many_rounds(run):
+    fake = Scripted()
+    assert run(fake, "--agents", "2", "--rounds", "13", "--yes").exit_code == 0
+    assert fake.debates == 1
+
+
+def test_two_series_of_the_same_second_get_their_own_folder(tmp_path):
+    folders = {repeat_folder(tmp_path, "Ban cars?") for _ in range(5)}
+    assert len(folders) == 5
+    assert all(json.dumps(f.name).startswith('"repeat_ban_cars_') for f in folders)
